@@ -243,29 +243,69 @@ func getGetCertificateFunc(c *tls.Config, ca []*Certificate) func(hello *tls.Cli
 	}
 }
 
+func matchCertDomain(leaf *x509.Certificate, domain string) bool {
+	if domain == "" {
+		return false
+	}
+	gdomain := "*"
+	if index := strings.IndexByte(domain, '.'); index != -1 {
+		gdomain += domain[index:]
+	}
+
+	names := append([]string{leaf.Subject.CommonName}, leaf.DNSNames...)
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		nameLower := strings.ToLower(name)
+		if nameLower == domain || nameLower == gdomain {
+			return true
+		}
+		// If cert is wildcard *.your.domain.com or domain your.domain.com and domain is support.zoom.us.your.domain.com
+		if strings.HasPrefix(nameLower, "*.") {
+			suffix := nameLower[1:] // ".your.domain.com"
+			if strings.HasSuffix(domain, suffix) {
+				return true
+			}
+		} else if strings.HasSuffix(domain, "."+nameLower) {
+			return true
+		}
+	}
+	return false
+}
+
 func getNewGetCertificateFunc(certs []*tls.Certificate, rejectUnknownSNI bool) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if len(certs) == 0 {
 			return nil, errNoCertificates
 		}
-		sni := strings.ToLower(hello.ServerName)
-		if !rejectUnknownSNI && (len(certs) == 1 || sni == "") {
+		rawSni := strings.ToLower(strings.TrimSpace(hello.ServerName))
+		if !rejectUnknownSNI && (len(certs) == 1 || rawSni == "") {
 			return certs[0], nil
 		}
-		gsni := "*"
-		if index := strings.IndexByte(sni, '.'); index != -1 {
-			gsni += sni[index:]
-		}
-		for _, keyPair := range certs {
-			if keyPair.Leaf.Subject.CommonName == sni || keyPair.Leaf.Subject.CommonName == gsni {
-				return keyPair, nil
+
+		var candidateSNIs []string
+		if strings.Contains(rawSni, ":") {
+			parts := strings.Split(rawSni, ":")
+			for _, p := range parts {
+				p = strings.TrimSpace(p)
+				if p != "" {
+					candidateSNIs = append(candidateSNIs, p)
+				}
 			}
-			for _, name := range keyPair.Leaf.DNSNames {
-				if name == sni || name == gsni {
+		}
+		if rawSni != "" {
+			candidateSNIs = append(candidateSNIs, rawSni)
+		}
+
+		for _, sni := range candidateSNIs {
+			for _, keyPair := range certs {
+				if keyPair.Leaf != nil && matchCertDomain(keyPair.Leaf, sni) {
 					return keyPair, nil
 				}
 			}
 		}
+
 		if rejectUnknownSNI {
 			return nil, errNoCertificates
 		}
