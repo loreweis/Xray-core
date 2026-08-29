@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/onering"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -45,10 +46,33 @@ func init() {
 
 func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, ed []byte) (net.Conn, error) {
 	wsSettings := streamSettings.ProtocolSettings.(*Config)
+	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+
+	var oneringCfg *onering.Config
+	if tConfig != nil && tConfig.ServerName != "" {
+		if cfg, err := onering.Parse(tConfig.ServerName); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
+	if oneringCfg == nil && wsSettings.Host != "" {
+		if cfg, err := onering.Parse(wsSettings.Host); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
+
+	actualDest := dest
+	if oneringCfg != nil && oneringCfg.Enabled {
+		bugDomain := oneringCfg.GetDialAddress()
+		actualDest = net.Destination{
+			Network: dest.Network,
+			Address: net.ParseAddress(bugDomain),
+			Port:    dest.Port,
+		}
+	}
 
 	dialer := &websocket.Dialer{
 		NetDial: func(network, addr string) (net.Conn, error) {
-			conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+			conn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
 			if err != nil {
 				return nil, err
 			}
@@ -71,7 +95,6 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 
 	protocol := "ws"
 
-	tConfig := tls.ConfigFromStreamSettings(streamSettings)
 	if tConfig != nil {
 		protocol = "wss"
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
@@ -79,7 +102,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
 				// Like the NetDial in the dialer
-				pconn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+				pconn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
 				if err != nil {
 					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
 					return nil, err
@@ -114,7 +137,9 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	if browser_dialer.HasBrowserDialer() {
 		// For Browser Dialer's optimized IP and non-standard port
 		host := wsSettings.Host
-		if host == "" && tConfig.ServerName != "" {
+		if oneringCfg != nil && oneringCfg.Enabled {
+			host = oneringCfg.RealDomain
+		} else if host == "" && tConfig != nil && tConfig.ServerName != "" {
 			host = tConfig.ServerName
 		}
 		if host == "" {
@@ -134,6 +159,9 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	host := dest.Address.String()
+	if oneringCfg != nil && oneringCfg.Enabled {
+		host = oneringCfg.GetDialAddress()
+	}
 	if !(protocol == "ws" && dest.Port == 80) && !(protocol == "wss" && dest.Port == 443) {
 		host += ":" + dest.Port.String()
 	}
@@ -141,12 +169,16 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 
 	header := wsSettings.GetRequestHeader()
 	// See dialer.DialContext()
-	header.Set("Host", wsSettings.Host)
-	if header.Get("Host") == "" && tConfig != nil {
-		header.Set("Host", tConfig.ServerName)
-	}
-	if header.Get("Host") == "" {
-		header.Set("Host", dest.Address.String())
+	if oneringCfg != nil && oneringCfg.Enabled {
+		header.Set("Host", oneringCfg.RealDomain)
+	} else {
+		header.Set("Host", wsSettings.Host)
+		if header.Get("Host") == "" && tConfig != nil {
+			header.Set("Host", tConfig.ServerName)
+		}
+		if header.Get("Host") == "" {
+			header.Set("Host", dest.Address.String())
+		}
 	}
 	if ed != nil {
 		// RawURLEncoding is support by both V2Ray/V2Fly and XRay.

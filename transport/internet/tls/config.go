@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
+	"github.com/xtls/xray-core/common/onering"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
@@ -320,6 +321,19 @@ func (c *Config) parseServerName() string {
 	return c.ServerName
 }
 
+// GetOneringConfig parses and returns the Onering configuration from ServerName.
+// Returns nil if parsing fails or Onering is not enabled.
+func (c *Config) GetOneringConfig() *onering.Config {
+	if c == nil || c.ServerName == "" {
+		return nil
+	}
+	cfg, err := onering.Parse(c.ServerName)
+	if err != nil {
+		return nil
+	}
+	return cfg
+}
+
 func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) (err error) {
 	// extract x509 certificates from rawCerts (verifiedChains will be nil if InsecureSkipVerify is true)
 	certs := make([]*x509.Certificate, len(rawCerts))
@@ -455,7 +469,11 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	if sn := c.parseServerName(); len(sn) > 0 {
-		config.ServerName = sn
+		if oneringCfg, err := onering.Parse(sn); err == nil && oneringCfg.Enabled {
+			config.ServerName = oneringCfg.GetTLSSNI()
+		} else {
+			config.ServerName = sn
+		}
 	}
 
 	if len(c.CurvePreferences) > 0 {

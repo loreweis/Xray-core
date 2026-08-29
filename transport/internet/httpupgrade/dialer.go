@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/onering"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -45,10 +46,33 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 
 func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
+	tConfig := tls.ConfigFromStreamSettings(streamSettings)
 
-	pconn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+	var oneringCfg *onering.Config
+	if tConfig != nil && tConfig.ServerName != "" {
+		if cfg, err := onering.Parse(tConfig.ServerName); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
+	if oneringCfg == nil && transportConfiguration.Host != "" {
+		if cfg, err := onering.Parse(transportConfiguration.Host); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
+
+	actualDest := dest
+	if oneringCfg != nil && oneringCfg.Enabled {
+		bugDomain := oneringCfg.GetDialAddress()
+		actualDest = net.Destination{
+			Network: dest.Network,
+			Address: net.ParseAddress(bugDomain),
+			Port:    dest.Port,
+		}
+	}
+
+	pconn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
 	if err != nil {
-		errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
+		errors.LogErrorInner(ctx, err, "failed to dial to ", actualDest)
 		return nil, err
 	}
 
@@ -63,7 +87,6 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 
 	var conn net.Conn
 	var requestURL url.URL
-	tConfig := tls.ConfigFromStreamSettings(streamSettings)
 	if tConfig != nil {
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
@@ -80,12 +103,16 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		requestURL.Scheme = "http"
 	}
 
-	requestURL.Host = transportConfiguration.Host
-	if requestURL.Host == "" && tConfig != nil {
-		requestURL.Host = tConfig.ServerName
-	}
-	if requestURL.Host == "" {
-		requestURL.Host = dest.Address.String()
+	if oneringCfg != nil && oneringCfg.Enabled {
+		requestURL.Host = oneringCfg.RealDomain
+	} else {
+		requestURL.Host = transportConfiguration.Host
+		if requestURL.Host == "" && tConfig != nil {
+			requestURL.Host = tConfig.ServerName
+		}
+		if requestURL.Host == "" {
+			requestURL.Host = dest.Address.String()
+		}
 	}
 	requestURL.Path = transportConfiguration.GetNormalizedPath()
 	req := &http.Request{
