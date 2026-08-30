@@ -59,6 +59,11 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 			oneringCfg = cfg
 		}
 	}
+	if oneringCfg == nil && dest.Address != nil {
+		if cfg, err := onering.Parse(dest.Address.String()); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
 
 	actualDest := dest
 	if oneringCfg != nil && oneringCfg.Enabled {
@@ -98,6 +103,9 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	if tConfig != nil {
 		protocol = "wss"
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		if oneringCfg != nil && oneringCfg.Enabled {
+			tlsConfig.ServerName = oneringCfg.GetTLSSNI()
+		}
 		dialer.TLSClientConfig = tlsConfig
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {

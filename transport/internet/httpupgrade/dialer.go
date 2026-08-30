@@ -59,6 +59,11 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 			oneringCfg = cfg
 		}
 	}
+	if oneringCfg == nil && dest.Address != nil {
+		if cfg, err := onering.Parse(dest.Address.String()); err == nil && cfg.Enabled {
+			oneringCfg = cfg
+		}
+	}
 
 	actualDest := dest
 	if oneringCfg != nil && oneringCfg.Enabled {
@@ -89,6 +94,9 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	var requestURL url.URL
 	if tConfig != nil {
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		if oneringCfg != nil && oneringCfg.Enabled {
+			tlsConfig.ServerName = oneringCfg.GetTLSSNI()
+		}
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
 			conn = tls.UClient(pconn, tlsConfig, fingerprint)
 			if err := conn.(*tls.UConn).WebsocketHandshakeContext(ctx); err != nil {
