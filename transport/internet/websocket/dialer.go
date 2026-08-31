@@ -65,6 +65,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		}
 	}
 
+	// Override destination if Onering is enabled
 	actualDest := dest
 	if oneringCfg != nil && oneringCfg.Enabled {
 		bugDomain := oneringCfg.GetDialAddress()
@@ -105,11 +106,11 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		if oneringCfg != nil && oneringCfg.Enabled {
 			tlsConfig.ServerName = oneringCfg.GetTLSSNI()
+			tlsConfig.InsecureSkipVerify = true
 		}
 		dialer.TLSClientConfig = tlsConfig
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
-				// Like the NetDial in the dialer
 				pconn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
 				if err != nil {
 					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
@@ -125,7 +126,6 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 					pconn = newConn
 				}
 
-				// TLS and apply the handshake
 				cn := tls.UClient(pconn, tlsConfig, fingerprint).(*tls.UConn)
 				if err := cn.WebsocketHandshakeContext(ctx); err != nil {
 					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
@@ -143,7 +143,6 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	if browser_dialer.HasBrowserDialer() {
-		// For Browser Dialer's optimized IP and non-standard port
 		host := wsSettings.Host
 		if oneringCfg != nil && oneringCfg.Enabled {
 			host = oneringCfg.RealDomain
@@ -151,10 +150,10 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 			host = tConfig.ServerName
 		}
 		if host == "" {
-			host = dest.Address.String()
+			host = actualDest.Address.String()
 		}
-		if !(protocol == "ws" && dest.Port == 80) && !(protocol == "wss" && dest.Port == 443) {
-			host += ":" + dest.Port.String()
+		if !(protocol == "ws" && actualDest.Port == 80) && !(protocol == "wss" && actualDest.Port == 443) {
+			host += ":" + actualDest.Port.String()
 		}
 		uri := protocol + "://" + host + wsSettings.GetNormalizedPath()
 
@@ -166,17 +165,13 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		return NewConnection(conn, conn.RemoteAddr(), nil, wsSettings.HeartbeatPeriod), nil
 	}
 
-	host := dest.Address.String()
-	if oneringCfg != nil && oneringCfg.Enabled {
-		host = oneringCfg.GetDialAddress()
-	}
-	if !(protocol == "ws" && dest.Port == 80) && !(protocol == "wss" && dest.Port == 443) {
-		host += ":" + dest.Port.String()
+	host := actualDest.Address.String()
+	if !(protocol == "ws" && actualDest.Port == 80) && !(protocol == "wss" && actualDest.Port == 443) {
+		host += ":" + actualDest.Port.String()
 	}
 	uri := protocol + "://" + host + wsSettings.GetNormalizedPath()
 
 	header := wsSettings.GetRequestHeader()
-	// See dialer.DialContext()
 	if oneringCfg != nil && oneringCfg.Enabled {
 		header.Set("Host", oneringCfg.RealDomain)
 	} else {
@@ -189,7 +184,6 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		}
 	}
 	if ed != nil {
-		// RawURLEncoding is support by both V2Ray/V2Fly and XRay.
 		header.Set("Sec-WebSocket-Protocol", base64.RawURLEncoding.EncodeToString(ed))
 	}
 
