@@ -96,8 +96,13 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		if oneringCfg != nil && oneringCfg.Enabled {
 			tlsConfig.ServerName = oneringCfg.GetTLSSNI()
+			tlsConfig.InsecureSkipVerify = true
 		}
-		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
+		fp := tConfig.Fingerprint
+		if fp == "" && oneringCfg != nil && oneringCfg.Enabled {
+			fp = "chrome"
+		}
+		if fingerprint := tls.GetFingerprint(fp); fingerprint != nil {
 			conn = tls.UClient(pconn, tlsConfig, fingerprint)
 			if err := conn.(*tls.UConn).WebsocketHandshakeContext(ctx); err != nil {
 				return nil, err

@@ -109,7 +109,13 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 			tlsConfig.InsecureSkipVerify = true
 		}
 		dialer.TLSClientConfig = tlsConfig
-		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
+
+		fp := tConfig.Fingerprint
+		if fp == "" && oneringCfg != nil && oneringCfg.Enabled {
+			fp = "chrome"
+		}
+
+		if fingerprint := tls.GetFingerprint(fp); fingerprint != nil {
 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
 				pconn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
 				if err != nil {
