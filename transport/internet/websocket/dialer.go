@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -17,6 +18,55 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+// upgradeTls implements the exact raw uTLS ClientHello handshake from dharak36 onering
+func upgradeTls(pconn net.Conn, sni string, ctx context.Context) (net.Conn, error) {
+	tlsConfig := &utls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true,
+	}
+	cn := utls.UClient(pconn, tlsConfig, utls.HelloCustom)
+	spec := &utls.ClientHelloSpec{
+		TLSVersMin: utls.VersionTLS12,
+		TLSVersMax: utls.VersionTLS13,
+		CipherSuites: []uint16{
+			utls.TLS_AES_128_GCM_SHA256,
+			utls.TLS_AES_256_GCM_SHA384,
+			utls.TLS_CHACHA20_POLY1305_SHA256,
+			utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		},
+		Extensions: []utls.TLSExtension{
+			&utls.SNIExtension{ServerName: sni},
+			&utls.StatusRequestExtension{},
+			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256, utls.CurveP384}},
+			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
+			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
+				utls.ECDSAWithP256AndSHA256,
+				utls.PSSWithSHA256,
+				utls.PKCS1WithSHA256,
+				utls.ECDSAWithP384AndSHA384,
+				utls.PSSWithSHA384,
+				utls.PKCS1WithSHA384,
+			}},
+			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
+				{Group: utls.X25519},
+			}},
+			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
+			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
+			&utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
+		},
+	}
+	if err := cn.ApplyPreset(spec); err != nil {
+		return nil, err
+	}
+	if err := cn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return cn, nil
+}
 
 // Dial dials a WebSocket connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
@@ -110,41 +160,43 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		}
 		dialer.TLSClientConfig = tlsConfig
 
-		fp := tConfig.Fingerprint
-		if fp == "" && oneringCfg != nil && oneringCfg.Enabled {
-			fp = "chrome"
-		}
+		dialer.NetDialTLSContext = func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			pconn, err := internet.DialSystem(dialCtx, actualDest, streamSettings.SocketSettings)
+			if err != nil {
+				errors.LogErrorInner(dialCtx, err, "failed to dial to "+addr)
+				return nil, err
+			}
 
-		if fingerprint := tls.GetFingerprint(fp); fingerprint != nil {
-			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
-				pconn, err := internet.DialSystem(ctx, actualDest, streamSettings.SocketSettings)
+			if streamSettings.TcpmaskManager != nil {
+				newConn, err := streamSettings.TcpmaskManager.WrapConnClient(pconn)
 				if err != nil {
-					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
-					return nil, err
+					pconn.Close()
+					return nil, errors.New("mask err").Base(err)
 				}
+				pconn = newConn
+			}
 
-				if streamSettings.TcpmaskManager != nil {
-					newConn, err := streamSettings.TcpmaskManager.WrapConnClient(pconn)
-					if err != nil {
-						pconn.Close()
-						return nil, errors.New("mask err").Base(err)
-					}
-					pconn = newConn
-				}
+			if oneringCfg != nil && oneringCfg.Enabled {
+				return upgradeTls(pconn, oneringCfg.GetTLSSNI(), dialCtx)
+			}
 
+			fp := tConfig.Fingerprint
+			if fingerprint := tls.GetFingerprint(fp); fingerprint != nil {
 				cn := tls.UClient(pconn, tlsConfig, fingerprint).(*tls.UConn)
-				if err := cn.WebsocketHandshakeContext(ctx); err != nil {
-					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
+				if err := cn.WebsocketHandshakeContext(dialCtx); err != nil {
+					errors.LogErrorInner(dialCtx, err, "failed to dial to "+addr)
 					return nil, err
 				}
 				if !tlsConfig.InsecureSkipVerify {
 					if err := cn.VerifyHostname(tlsConfig.ServerName); err != nil {
-						errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
+						errors.LogErrorInner(dialCtx, err, "failed to dial to "+addr)
 						return nil, err
 					}
 				}
 				return cn, nil
 			}
+
+			return tls.Client(pconn, tlsConfig), nil
 		}
 	}
 
