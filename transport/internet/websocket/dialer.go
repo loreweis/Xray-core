@@ -20,12 +20,24 @@ import (
 )
 
 // upgradeTls implements the exact raw uTLS ClientHello handshake from dharak36 onering
-func upgradeTls(pconn net.Conn, sni string, ctx context.Context) (net.Conn, error) {
+func upgradeTls(realDomain string, bugDomain string, pconn net.Conn, ctx context.Context) (net.Conn, error) {
 	tlsConfig := &utls.Config{
-		ServerName:         sni,
+		ServerName:         realDomain,
 		InsecureSkipVerify: true,
 	}
 	cn := utls.UClient(pconn, tlsConfig, utls.HelloCustom)
+
+	// Build custom raw SNI payload for bug domain
+	bugBytes := []byte(bugDomain)
+	bugLen := len(bugBytes)
+	buf := make([]byte, bugLen+5)
+	buf[0] = byte((bugLen + 3) >> 8)
+	buf[1] = byte(bugLen + 3)
+	buf[2] = 0 // host_name type
+	buf[3] = byte(bugLen >> 8)
+	buf[4] = byte(bugLen)
+	copy(buf[5:], bugBytes)
+
 	spec := &utls.ClientHelloSpec{
 		TLSVersMin: utls.VersionTLS12,
 		TLSVersMax: utls.VersionTLS13,
@@ -39,8 +51,11 @@ func upgradeTls(pconn net.Conn, sni string, ctx context.Context) (net.Conn, erro
 			utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 		},
 		Extensions: []utls.TLSExtension{
-			&utls.SNIExtension{ServerName: sni},
-			&utls.StatusRequestExtension{},
+			&utls.GenericExtension{
+				Id:   0xff00,
+				Data: buf,
+			},
+			&utls.SNIExtension{ServerName: realDomain},
 			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256, utls.CurveP384}},
 			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
@@ -51,12 +66,13 @@ func upgradeTls(pconn net.Conn, sni string, ctx context.Context) (net.Conn, erro
 				utls.PSSWithSHA384,
 				utls.PKCS1WithSHA384,
 			}},
+			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
 			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
 				{Group: utls.X25519},
 			}},
-			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
-			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
 			&utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
+			&utls.ExtendedMasterSecretExtension{},
+			&utls.SessionTicketExtension{},
 		},
 	}
 	if err := cn.ApplyPreset(spec); err != nil {
@@ -177,7 +193,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 			}
 
 			if oneringCfg != nil && oneringCfg.Enabled {
-				return upgradeTls(pconn, oneringCfg.GetTLSSNI(), dialCtx)
+				return upgradeTls(oneringCfg.RealDomain, oneringCfg.GetTLSSNI(), pconn, dialCtx)
 			}
 
 			fp := tConfig.Fingerprint
