@@ -16,7 +16,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
-	"github.com/xtls/xray-core/common/onering"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
@@ -244,69 +243,29 @@ func getGetCertificateFunc(c *tls.Config, ca []*Certificate) func(hello *tls.Cli
 	}
 }
 
-func matchCertDomain(leaf *x509.Certificate, domain string) bool {
-	if domain == "" {
-		return false
-	}
-	gdomain := "*"
-	if index := strings.IndexByte(domain, '.'); index != -1 {
-		gdomain += domain[index:]
-	}
-
-	names := append([]string{leaf.Subject.CommonName}, leaf.DNSNames...)
-	for _, name := range names {
-		if name == "" {
-			continue
-		}
-		nameLower := strings.ToLower(name)
-		if nameLower == domain || nameLower == gdomain {
-			return true
-		}
-		// If cert is wildcard *.your.domain.com or domain your.domain.com and domain is support.zoom.us.your.domain.com
-		if strings.HasPrefix(nameLower, "*.") {
-			suffix := nameLower[1:] // ".your.domain.com"
-			if strings.HasSuffix(domain, suffix) {
-				return true
-			}
-		} else if strings.HasSuffix(domain, "."+nameLower) {
-			return true
-		}
-	}
-	return false
-}
-
 func getNewGetCertificateFunc(certs []*tls.Certificate, rejectUnknownSNI bool) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if len(certs) == 0 {
 			return nil, errNoCertificates
 		}
-		rawSni := strings.ToLower(strings.TrimSpace(hello.ServerName))
-		if !rejectUnknownSNI && (len(certs) == 1 || rawSni == "") {
+		sni := strings.ToLower(hello.ServerName)
+		if !rejectUnknownSNI && (len(certs) == 1 || sni == "") {
 			return certs[0], nil
 		}
-
-		var candidateSNIs []string
-		if strings.Contains(rawSni, ":") {
-			parts := strings.Split(rawSni, ":")
-			for _, p := range parts {
-				p = strings.TrimSpace(p)
-				if p != "" {
-					candidateSNIs = append(candidateSNIs, p)
-				}
+		gsni := "*"
+		if index := strings.IndexByte(sni, '.'); index != -1 {
+			gsni += sni[index:]
+		}
+		for _, keyPair := range certs {
+			if keyPair.Leaf.Subject.CommonName == sni || keyPair.Leaf.Subject.CommonName == gsni {
+				return keyPair, nil
 			}
-		}
-		if rawSni != "" {
-			candidateSNIs = append(candidateSNIs, rawSni)
-		}
-
-		for _, sni := range candidateSNIs {
-			for _, keyPair := range certs {
-				if keyPair.Leaf != nil && matchCertDomain(keyPair.Leaf, sni) {
+			for _, name := range keyPair.Leaf.DNSNames {
+				if name == sni || name == gsni {
 					return keyPair, nil
 				}
 			}
 		}
-
 		if rejectUnknownSNI {
 			return nil, errNoCertificates
 		}
@@ -319,19 +278,6 @@ func (c *Config) parseServerName() string {
 		return ""
 	}
 	return c.ServerName
-}
-
-// GetOneringConfig parses and returns the Onering configuration from ServerName.
-// Returns nil if parsing fails or Onering is not enabled.
-func (c *Config) GetOneringConfig() *onering.Config {
-	if c == nil || c.ServerName == "" {
-		return nil
-	}
-	cfg, err := onering.Parse(c.ServerName)
-	if err != nil {
-		return nil
-	}
-	return cfg
 }
 
 func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) (err error) {
@@ -469,11 +415,7 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	if sn := c.parseServerName(); len(sn) > 0 {
-		if oneringCfg, err := onering.Parse(sn); err == nil && oneringCfg.Enabled {
-			config.ServerName = oneringCfg.GetTLSSNI()
-		} else {
-			config.ServerName = sn
-		}
+		config.ServerName = sn
 	}
 
 	if len(c.CurvePreferences) > 0 {
