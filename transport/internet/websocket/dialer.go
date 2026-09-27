@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -12,12 +13,49 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/onering"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+type oneringConfig struct {
+	realDomain string
+	bugDomain  string
+}
+
+func parseOnering(input string) *oneringConfig {
+	if input == "" {
+		return nil
+	}
+	str := strings.TrimSpace(input)
+	if strings.HasPrefix(str, "onering:") {
+		str = strings.TrimPrefix(str, "onering:")
+	}
+	if strings.Contains(str, ":") {
+		parts := strings.Split(str, ":")
+		if len(parts) >= 2 {
+			real := strings.TrimSpace(parts[0])
+			bug := strings.TrimSpace(parts[1])
+			if real != "" && bug != "" {
+				isPort := true
+				for _, c := range bug {
+					if c < '0' || c > '9' {
+						isPort = false
+						break
+					}
+				}
+				if !isPort {
+					return &oneringConfig{
+						realDomain: real,
+						bugDomain:  bug,
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // upgradeTls implements the exact raw uTLS ClientHello handshake from dharak36 onering
 func upgradeTls(realDomain string, bugDomain string, pconn net.Conn, ctx context.Context) (net.Conn, error) {
@@ -114,30 +152,23 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	wsSettings := streamSettings.ProtocolSettings.(*Config)
 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
 
-	var oneringCfg *onering.Config
+	var oneringCfg *oneringConfig
 	if tConfig != nil && tConfig.ServerName != "" {
-		if cfg, err := onering.Parse(tConfig.ServerName); err == nil && cfg.Enabled {
-			oneringCfg = cfg
-		}
+		oneringCfg = parseOnering(tConfig.ServerName)
 	}
 	if oneringCfg == nil && wsSettings.Host != "" {
-		if cfg, err := onering.Parse(wsSettings.Host); err == nil && cfg.Enabled {
-			oneringCfg = cfg
-		}
+		oneringCfg = parseOnering(wsSettings.Host)
 	}
 	if oneringCfg == nil && dest.Address != nil {
-		if cfg, err := onering.Parse(dest.Address.String()); err == nil && cfg.Enabled {
-			oneringCfg = cfg
-		}
+		oneringCfg = parseOnering(dest.Address.String())
 	}
 
 	// Override destination if Onering is enabled
 	actualDest := dest
-	if oneringCfg != nil && oneringCfg.Enabled {
-		bugDomain := oneringCfg.GetDialAddress()
+	if oneringCfg != nil {
 		actualDest = net.Destination{
 			Network: dest.Network,
-			Address: net.ParseAddress(bugDomain),
+			Address: net.ParseAddress(oneringCfg.bugDomain),
 			Port:    dest.Port,
 		}
 	}
@@ -170,8 +201,8 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	if tConfig != nil {
 		protocol = "wss"
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
-		if oneringCfg != nil && oneringCfg.Enabled {
-			tlsConfig.ServerName = oneringCfg.GetTLSSNI()
+		if oneringCfg != nil {
+			tlsConfig.ServerName = oneringCfg.bugDomain
 			tlsConfig.InsecureSkipVerify = true
 		}
 		dialer.TLSClientConfig = tlsConfig
@@ -192,8 +223,8 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 				pconn = newConn
 			}
 
-			if oneringCfg != nil && oneringCfg.Enabled {
-				return upgradeTls(oneringCfg.RealDomain, oneringCfg.GetTLSSNI(), pconn, dialCtx)
+			if oneringCfg != nil {
+				return upgradeTls(oneringCfg.realDomain, oneringCfg.bugDomain, pconn, dialCtx)
 			}
 
 			fp := tConfig.Fingerprint
@@ -218,8 +249,8 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 
 	if browser_dialer.HasBrowserDialer() {
 		host := wsSettings.Host
-		if oneringCfg != nil && oneringCfg.Enabled {
-			host = oneringCfg.RealDomain
+		if oneringCfg != nil {
+			host = oneringCfg.realDomain
 		} else if host == "" && tConfig != nil && tConfig.ServerName != "" {
 			host = tConfig.ServerName
 		}
@@ -246,8 +277,8 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	uri := protocol + "://" + host + wsSettings.GetNormalizedPath()
 
 	header := wsSettings.GetRequestHeader()
-	if oneringCfg != nil && oneringCfg.Enabled {
-		header.Set("Host", oneringCfg.RealDomain)
+	if oneringCfg != nil {
+		header.Set("Host", oneringCfg.realDomain)
 	} else {
 		header.Set("Host", wsSettings.Host)
 		if header.Get("Host") == "" && tConfig != nil {
