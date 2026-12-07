@@ -3,6 +3,8 @@ package httpupgrade
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"strings"
@@ -97,8 +99,19 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 
+	// make a valid Sec-WebSocket-Key if not present
+	if len(req.Header.Values("Sec-WebSocket-Key")) == 0 {
+		var buf [16]byte
+		rand.Read(buf[:])
+		req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(buf[:]))
+	}
+	if len(req.Header.Values("Sec-WebSocket-Version")) == 0 {
+		req.Header.Set("Sec-WebSocket-Version", "13")
+	}
+
 	err = req.Write(conn)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 
@@ -111,6 +124,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	if transportConfiguration.Ed == 0 {
 		_, err = connRF.Read([]byte{})
 		if err != nil {
+			conn.Close()
 			return nil, err
 		}
 	}
